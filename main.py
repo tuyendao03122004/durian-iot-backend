@@ -75,7 +75,8 @@ class DeviceControl(Base):
     __tablename__ = "device_controls"
 
     id = Column(Integer, primary_key=True, index=True)
-    node_id = Column(String(50), unique=True, nullable=False)
+    master_id = Column(String(50), nullable=True, default="master_1")
+    node_id = Column(String(50), nullable=False)
     pump_status = Column(Boolean, default=False)
     mode = Column(String(20), default="manual")
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -143,6 +144,7 @@ class ThresholdUpdate(BaseModel):
     max_soil_moisture: float = 80.0
 
 class PumpControlRequest(BaseModel):
+    master_id: Optional[str] = None
     node_id: str
     action: str
 
@@ -378,21 +380,40 @@ def control_pump(req: PumpControlRequest):
     try:
         action_upper = req.action.upper()
         status_bool = (action_upper == "ON")
+        master_id = req.master_id or "master_1"
         
-        ctrl = db.query(DeviceControl).filter(DeviceControl.node_id == req.node_id).first()
+        ctrl = db.query(DeviceControl).filter(
+            DeviceControl.node_id == req.node_id,
+            DeviceControl.master_id == master_id
+        ).first()
+
         if not ctrl:
-            ctrl = DeviceControl(node_id=req.node_id, pump_status=status_bool, mode="manual")
+            ctrl = DeviceControl(
+                master_id=master_id,
+                node_id=req.node_id,
+                pump_status=status_bool,
+                mode="manual"
+            )
             db.add(ctrl)
         else:
             ctrl.pump_status = status_bool
             ctrl.updated_at = datetime.utcnow()
         db.commit()
 
-        topic = f"farm/durian/control/{req.node_id}"
-        payload = json.dumps({"pump": action_upper, "node_id": req.node_id})
+        topic = f"farm/durian/control/{master_id}/{req.node_id}"
+        payload = json.dumps({
+            "master_id": master_id,
+            "node_id": req.node_id,
+            "pump": action_upper
+        })
         mqtt_client.publish(topic, payload)
 
-        return {"status": "success", "node_id": req.node_id, "pump": action_upper}
+        return {
+            "status": "success",
+            "master_id": master_id,
+            "node_id": req.node_id,
+            "pump": action_upper
+        }
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
@@ -424,13 +445,86 @@ def get_weather(city: str = "Tien Giang"):
         resp = httpx.get(url, timeout=5.0)
         data = resp.json()
         return {
-            "temp": data["main"]["temp"],
+            "temp": round(data["main"]["temp"], 1),
             "humidity": data["main"]["humidity"],
-            "description": data["weather"][0]["description"],
+            "description": data["weather"][0]["description"].capitalize(),
             "rain_1h": data.get("rain", {}).get("1h", 0.0)
         }
     except Exception as e:
-        return {"error": f"Lỗi lấy thông tin thời tiết: {str(e)}"}
+        return {"error": f"Lỗi thời tiết: {str(e)}"}
+
+@app.get("/api/v1/weather/forecast")
+def get_weather_forecast(city: str = "Tien Giang"):
+    """API Lấy Dự Báo Thời Tiết Thực Tế Chi Tiết Theo Ngày & Theo Giờ"""
+    api_key = os.getenv("OPENWEATHER_API_KEY", "")
+    if not api_key:
+        return {"status": "demo", "city": city, "forecast": []}
+
+    url = f"https://api.openweathermap.org/data/2.5/forecast?q={city}&appid={api_key}&units=metric&lang=vi"
+    try:
+        resp = httpx.get(url, timeout=8.0)
+        data = resp.json()
+
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=500, detail=f"Lỗi OpenWeather: {data.get('message')}"
+            )
+
+        daily_grouped = {}
+        for item in data["list"]:
+            dt_txt = item["dt_txt"]
+            date_str = dt_txt.split(" ")[0]
+            time_str = dt_txt.split(" ")[1][:5]
+
+            hourly_entry = {
+                "time": time_str,
+                "temp": f"{round(item['main']['temp'])}°C",
+                "humidity": f"{item['main']['humidity']}%",
+                "description": item["weather"][0]["description"].capitalize(),
+                "icon": item["weather"][0]["icon"],
+            }
+
+            if date_str not in daily_grouped:
+                daily_grouped[date_str] = {
+                    "date": date_str,
+                    "temps": [],
+                    "humidities": [],
+                    "descriptions": [],
+                    "icons": [],
+                    "hourly": [],
+                }
+
+            daily_grouped[date_str]["temps"].append(item["main"]["temp"])
+            daily_grouped[date_str]["humidities"].append(item["main"]["humidity"])
+            daily_grouped[date_str]["descriptions"].append(
+                item["weather"][0]["description"].capitalize()
+            )
+            daily_grouped[date_str]["icons"].append(item["weather"][0]["icon"])
+            daily_grouped[date_str]["hourly"].append(hourly_entry)
+
+        forecast_result = []
+        for date_key, val in daily_grouped.items():
+            min_t = round(min(val["temps"]))
+            max_t = round(max(val["temps"]))
+            avg_hum = round(sum(val["humidities"]) / len(val["humidities"]))
+            main_desc = max(set(val["descriptions"]), key=val["descriptions"].count)
+            main_icon = max(set(val["icons"]), key=val["icons"].count)
+
+            forecast_result.append({
+                "date": date_key,
+                "temp_range": f"{min_t}°C - {max_t}°C",
+                "avg_humidity": f"{avg_hum}%",
+                "description": main_desc,
+                "icon_code": main_icon,
+                "hourly": val["hourly"],
+            })
+
+        return {"status": "success", "city": city, "forecast": forecast_result}
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Lỗi truy vấn thời tiết: {str(e)}"
+        )
 
 @app.get("/api/v1/export/excel")
 def export_excel(node_id: Optional[str] = None):
@@ -470,7 +564,7 @@ def export_excel(node_id: Optional[str] = None):
     finally:
         db.close()
 
-# ----------------- G. Chatbot AI Gemini -----------------
+# ----------------- Chatbot AI Gemini -----------------
 @app.post("/api/v1/chat")
 def chat_with_durian_ai(req: ChatRequest):
     """API Chatbot AI tư vấn sức khỏe cây sầu riêng (Context Injection)"""
@@ -522,8 +616,8 @@ Dưới đây là DỮ LIỆU THỜI GIAN THỰC từ hệ thống cảm biến 
 Câu hỏi của nông dân: "{req.message}"
 """
 
-        # 4. Gọi Gemini API (Sử dụng model gemini-3.5-flash-lite)
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={gemini_api_key}"
+        # 4. Gọi Gemini API (Sử dụng model gemini-2.5-flash)
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_api_key}"
         headers = {"Content-Type": "application/json"}
         payload = {
             "contents": [{
@@ -547,108 +641,3 @@ Câu hỏi của nông dân: "{req.message}"
         raise HTTPException(status_code=500, detail=f"Lỗi xử lý Chatbot: {str(e)}")
     finally:
         db.close()
-        # ----------------- E. API Thời Tiết & Dự Báo Thực Tế -----------------
-@app.get("/api/v1/weather")
-def get_weather(city: str = "Tien Giang"):
-  api_key = os.getenv("OPENWEATHER_API_KEY", "")
-  if not api_key:
-    return {
-        "status": "demo",
-        "temp": 31.5,
-        "humidity": 75,
-        "description": "Nắng nhẹ, mây rải rác",
-        "rain_1h": 0.0,
-    }
-
-  url = f"https://api.openweathermap.org/data/2.5/weather?q={city}&appid={api_key}&units=metric&lang=vi"
-  try:
-    resp = httpx.get(url, timeout=5.0)
-    data = resp.json()
-    return {
-        "temp": round(data["main"]["temp"], 1),
-        "humidity": data["main"]["humidity"],
-        "description": data["weather"][0]["description"].capitalize(),
-        "rain_1h": data.get("rain", {}).get("1h", 0.0),
-    }
-  except Exception as e:
-    return {"error": f"Lỗi thời tiết: {str(e)}"}
-
-
-@app.get("/api/v1/weather/forecast")
-def get_weather_forecast(city: str = "Tien Giang"):
-  """API Lấy Dự Báo Thời Tiết Thực Tế Chi Tiết Theo Ngày & Theo Giờ"""
-  api_key = os.getenv("OPENWEATHER_API_KEY", "")
-  if not api_key:
-    # Trả về dữ liệu fallback linh hoạt nếu chưa gắn API Key
-    return {"status": "demo", "city": city, "forecast": []}
-
-  url = f"https://api.openweathermap.org/data/2.5/forecast?q={city}&appid={api_key}&units=metric&lang=vi"
-  try:
-    resp = httpx.get(url, timeout=8.0)
-    data = resp.json()
-
-    if resp.status_code != 200:
-      raise HTTPException(
-          status_code=500, detail=f"Lỗi OpenWeather: {data.get('message')}"
-      )
-
-    # Nhóm dữ liệu 40 mốc (mỗi 3h) theo từng Ngày (YYYY-MM-DD)
-    daily_grouped = {}
-    for item in data["list"]:
-      dt_txt = item["dt_txt"]  # Định dạng "YYYY-MM-DD HH:MM:SS"
-      date_str = dt_txt.split(" ")[0]
-      time_str = dt_txt.split(" ")[1][:5]  # "HH:MM"
-
-      hourly_entry = {
-          "time": time_str,
-          "temp": f"{round(item['main']['temp'])}°C",
-          "humidity": f"{item['main']['humidity']}%",
-          "description": item["weather"][0]["description"].capitalize(),
-          "icon": item["weather"][0]["icon"],
-      }
-
-      if date_str not in daily_grouped:
-        daily_grouped[date_str] = {
-            "date": date_str,
-            "temps": [],
-            "humidities": [],
-            "descriptions": [],
-            "icons": [],
-            "hourly": [],
-        }
-
-      daily_grouped[date_str]["temps"].append(item["main"]["temp"])
-      daily_grouped[date_str]["humidities"].append(item["main"]["humidity"])
-      daily_grouped[date_str]["descriptions"].append(
-          item["weather"][0]["description"].capitalize()
-      )
-      daily_grouped[date_str]["icons"].append(item["weather"][0]["icon"])
-      daily_grouped[date_str]["hourly"].append(hourly_entry)
-
-    # Tổng hợp danh sách dự báo ngày
-    forecast_result = []
-    for date_key, val in daily_grouped.items():
-      min_t = round(min(val["temps"]))
-      max_t = round(max(val["temps"]))
-      avg_hum = round(sum(val["humidities"]) / len(val["humidities"]))
-      # Lấy trạng thái thời tiết phổ biến nhất trong ngày
-      main_desc = max(
-          set(val["descriptions"]), key=val["descriptions"].count
-      )
-      main_icon = max(set(val["icons"]), key=val["icons"].count)
-
-      forecast_result.append({
-          "date": date_key,
-          "temp_range": f"{min_t}°C - {max_t}°C",
-          "avg_humidity": f"{avg_hum}%",
-          "description": main_desc,
-          "icon_code": main_icon,
-          "hourly": val["hourly"],
-      })
-
-    return {"status": "success", "city": city, "forecast": forecast_result}
-
-  except Exception as e:
-    raise HTTPException(
-        status_code=500, detail=f"Lỗi truy vấn thời tiết: {str(e)}"
-    )
