@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 import paho.mqtt.client as mqtt
 
-from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Boolean
+from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Boolean, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 import bcrypt
@@ -82,6 +82,15 @@ class DeviceControl(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 Base.metadata.create_all(bind=engine)
+
+# Đảm bảo cột master_id tồn tại nếu bảng device_controls đã được tạo từ trước
+try:
+    with engine.begin() as conn:
+        conn.execute(
+            text("ALTER TABLE device_controls ADD COLUMN IF NOT EXISTS master_id VARCHAR(50) DEFAULT 'master_1';")
+        )
+except Exception as e:
+    print(f"[DB Migration Notice] {e}")
 
 # ==========================================
 # 2. Cấu hình MQTT Broker (EMQX Cloud)
@@ -521,6 +530,8 @@ def get_weather_forecast(city: str = "Tien Giang"):
 
         return {"status": "success", "city": city, "forecast": forecast_result}
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Lỗi truy vấn thời tiết: {str(e)}"
@@ -577,15 +588,23 @@ def chat_with_durian_ai(req: ChatRequest):
     
     db = SessionLocal()
     try:
-        # 1. Truy vấn dữ liệu cảm biến 6 bản ghi mới nhất từ Supabase
-        recent_logs = db.query(SensorLog).order_by(SensorLog.created_at.desc()).limit(6).all()
+        # 1. Truy vấn bản ghi mới nhất của TỪNG node_id để không bị sót node nào
+        node_ids = [row[0] for row in db.query(SensorLog.node_id).distinct().all()]
         sensor_context = []
-        for log in recent_logs:
-            sensor_context.append(
-                f"- Node: {log.node_id} | Nhiệt độ: {log.temperature}°C | "
-                f"Độ ẩm đất: {log.soil_moisture}% | Độ ẩm KK: {log.humidity}% | "
-                f"Ánh sáng: {log.light_lux} Lux | Thời gian: {log.created_at}"
+        for nid in node_ids:
+            latest_log = (
+                db.query(SensorLog)
+                .filter(SensorLog.node_id == nid)
+                .order_by(SensorLog.created_at.desc())
+                .first()
             )
+            if latest_log:
+                sensor_context.append(
+                    f"- Node: {latest_log.node_id} | Nhiệt độ: {latest_log.temperature}°C | "
+                    f"Độ ẩm đất: {latest_log.soil_moisture}% | Độ ẩm KK: {latest_log.humidity}% | "
+                    f"Ánh sáng: {latest_log.light_lux} Lux | Pin: {latest_log.battery}% | "
+                    f"Thời gian: {latest_log.created_at}"
+                )
         sensor_data_str = "\n".join(sensor_context) if sensor_context else "Chưa có dữ liệu cảm biến."
 
         # 2. Lấy dữ liệu thời tiết ngoài trời
@@ -616,8 +635,7 @@ Dưới đây là DỮ LIỆU THỜI GIAN THỰC từ hệ thống cảm biến 
 Câu hỏi của nông dân: "{req.message}"
 """
 
-        # 4. Gọi Gemini API (Sử dụng model gemini-2.5-flash)
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_api_key}"
+        # 4. Gọi Gemini API (Ưu tiên gemini-3.8-flash, dự phòng gemini-3.5-flash-lite)
         headers = {"Content-Type": "application/json"}
         payload = {
             "contents": [{
@@ -625,15 +643,22 @@ Câu hỏi của nông dân: "{req.message}"
             }]
         }
 
-        with httpx.Client(timeout=15.0) as client:
-            response = client.post(url, json=payload, headers=headers)
-            res_data = response.json()
-            
-            if response.status_code != 200:
-                raise HTTPException(status_code=500, detail=f"Lỗi Gemini API: {res_data}")
-                
-            reply_text = res_data["candidates"][0]["content"]["parts"][0]["text"]
-            return {"reply": reply_text}
+        models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+        last_error = None
+
+        with httpx.Client(timeout=20.0) as client:
+            for model_name in models_to_try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_api_key}"
+                response = client.post(url, json=payload, headers=headers)
+                res_data = response.json()
+
+                if response.status_code == 200:
+                    reply_text = res_data["candidates"][0]["content"]["parts"][0]["text"]
+                    return {"reply": reply_text}
+
+                last_error = res_data
+
+            raise HTTPException(status_code=500, detail=f"Lỗi Gemini API: {last_error}")
 
     except HTTPException:
         raise
